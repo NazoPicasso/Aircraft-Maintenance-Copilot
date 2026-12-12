@@ -2,7 +2,7 @@
 
 > An agentic AI system that turns a defect report into a cited, auditable troubleshooting plan, and refuses to answer when the evidence isn't there.
 
-**Status:** 🚧 In design | **Data:** public + synthetic only | **License:** MIT
+**Status:** 🚧 Early scaffold (Phases 0-5 baseline) | **Data:** public + synthetic only | **License:** MIT
 
 ---
 
@@ -26,158 +26,138 @@ Generic LLM assistants fail here because they hallucinate procedures, cannot sho
 - No real proprietary manuals or customer data.
 - Does not make autonomous release-to-service decisions.
 
-## 3. System overview
+## 3. Quickstart
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,anthropic]"
+pytest                                   # runs with a mock LLM, no API key needed
+
+# real run
+cp .env.example .env                     # fill in key + model name
+export $(grep -v '^#' .env | xargs)
+# put public PDFs/text (e.g. FAA handbooks) into data/raw/
+python -m mropilot.ingestion.cli data/raw data/processed/index.json
+uvicorn mropilot.api.main:app --reload
+python evals/run_eval.py
+```
+
+> **Note:** BM25 scores are meaningless on a corpus of one or two tiny documents (IDF collapses), so the agent will abstain. Index a real corpus before judging behaviour.
+
+API:
+- `POST /runs` with `{"text": "<defect report>"}` returns a plan, decision and status
+- `POST /runs/{id}/review` with `{"approve": true, "reviewer": "...", "reason": "..."}` records the human decision
+- `GET /audit/verify` checks the hash chain of the audit log
+
+## 4. System overview
 
 ```
 Defect report (text / structured form)
         │
         ▼
 ┌───────────────────┐
-│ Intake Agent      │  normalise, extract ATA chapter, component, symptom, severity
+│ Intake Agent      │  extract component, symptom, ATA chapter; flag missing fields
 └─────────┬─────────┘
           ▼
 ┌───────────────────┐
-│ Planner Agent     │  decomposes into diagnostic sub-questions
+│ Retrieval         │  BM25 today; hybrid + reranker planned
 └─────────┬─────────┘
-          ▼
-┌───────────────────┐     ┌────────────────────────┐
-│ Retrieval Agent   │◄───►│ Hybrid index           │
-│ (tools)           │     │ BM25 + vectors + rerank│
-└─────────┬─────────┘     └────────────────────────┘
           ▼
 ┌───────────────────┐
 │ Reasoning Agent   │  drafts steps, each bound to evidence IDs
-└─────────┬─────────┘
+└─────────┬─────────┘     (steps with unknown/no citations are dropped in code)
           ▼
 ┌───────────────────┐
-│ Verifier / Critic │  checks citations, contradictions, unsupported claims
+│ Verifier          │  checks each step against its cited chunk
 └─────────┬─────────┘
           ▼
-   confidence gate ──── low ───► Abstain + Escalate
-          │ high
+   confidence gate ──── fail ───► Abstain + Escalate
+          │ pass
           ▼
-┌───────────────────┐
-│ Human Approval UI │  approve / edit / reject, with reason
-└─────────┬─────────┘
-          ▼
-   Audit log + final work-card draft
+   Human approval (API) ──► Audit log
 ```
 
-## 4. Agent roles
+## 5. Key design decisions
 
-| Agent | Responsibility | Key tools |
-|---|---|---|
-| Intake | Parse defect, map to ATA chapter and component, flag missing fields | schema validator, ATA lookup |
-| Planner | Break defect into diagnostic questions, decide retrieval strategy | none (pure reasoning) |
-| Retrieval | Fetch evidence from manuals, bulletins, ADs, past defects | hybrid search, reranker, metadata filter |
-| Reasoning | Compose ordered troubleshooting steps with citations | citation formatter |
-| Verifier | Check each step against its cited chunk, detect contradictions | NLI/entailment check, rule checks |
-| Orchestrator | State machine, retries, budget and loop limits | LangGraph state, tracer |
+1. **Citation-first generation.** Steps are generated *from* retrieved chunks. A step without a valid evidence ID is rejected in code, not by the model.
+2. **Abstention as a feature.** The gate fails closed: any unsupported step, missing critical field or low coverage means abstain.
+3. **Supersession handling.** Chunks carry `revision` and `superseded` metadata; superseded sources are excluded from retrieval by default.
+4. **Prompt-injection defence.** Retrieved text and defect reports are treated as untrusted data and delimited. Approval is never granted by the model.
+5. **Tamper-evident audit log.** Every intake, retrieval, reasoning, verification, gate and human decision is logged in a hash-chained JSONL file.
 
-## 5. Data sources (public / synthetic)
-
-| Source | Use |
-|---|---|
-| FAA Aviation Maintenance Technician Handbooks (public) | Stand-in for maintenance manual content |
-| FAA Airworthiness Directives and Advisory Circulars | Regulatory documents, cross-references |
-| NASA ASRS (Aviation Safety Reporting System) | Realistic free-text incident narratives |
-| NTSB incident reports | Failure case narratives |
-| Synthetic defect reports (LLM-generated, human-reviewed) | Labelled evaluation set |
-| Synthetic "service bulletins" | Controlled conflict and supersession tests |
-
-> Real OEM manuals are proprietary and are **not** used. Document the gap honestly in the write-up.
-
-## 6. Tech stack (planned)
-
-- **Language:** Python 3.11+
-- **Orchestration:** LangGraph (state machine with checkpoints)
-- **LLM layer:** provider-agnostic wrapper (hosted + local models)
-- **Retrieval:** Qdrant or pgvector, BM25 (rank_bm25 or OpenSearch), cross-encoder reranker
-- **Ingestion:** PyMuPDF / unstructured, section-aware chunking
-- **Backend:** FastAPI
-- **Storage:** PostgreSQL (audit log, runs), object store for documents
-- **UI:** Streamlit or React for the approval workflow
-- **Tracing:** OpenTelemetry + Langfuse (or similar)
-- **Eval:** pytest + custom harness, Ragas-style metrics
-- **Packaging:** Docker Compose
-
-## 7. Key design decisions
-
-1. **Citation-first generation.** Steps are generated *from* retrieved chunks, never from model memory. A step without an evidence ID is rejected.
-2. **Abstention as a feature.** A confidence gate combines retrieval score, verifier agreement and coverage. Below threshold → "insufficient evidence", with what's missing.
-3. **Supersession handling.** Document revisions and superseded bulletins are tracked in metadata so the agent prefers the latest valid source.
-4. **Prompt-injection defence.** Retrieved text is treated as untrusted data. It is delimited, and tool permissions are never granted based on document content.
-5. **Immutable audit log.** Every prompt, retrieval, tool call, verifier verdict and human decision is logged with a run ID.
-
-## 8. Repository structure
+## 6. Repository structure
 
 ```
 mropilot/
 ├── README.md
-├── docs/
-│   ├── architecture.md
-│   ├── data-sources.md
-│   ├── threat-model.md
-│   ├── eval-methodology.md
-│   └── decisions/            # ADRs
-├── data/
-│   ├── raw/                  # downloaded public docs (gitignored)
-│   ├── processed/
-│   └── synthetic/            # defect reports + gold labels
-├── src/mropilot/
-│   ├── ingestion/            # parse, chunk, metadata, index
-│   ├── retrieval/            # hybrid search, rerank, filters
-│   ├── agents/               # intake, planner, reasoning, verifier
-│   ├── graph/                # LangGraph workflow, state, gates
-│   ├── guardrails/           # abstention, injection defence, schema checks
-│   ├── audit/                # logging, run store
-│   ├── api/                  # FastAPI routes
-│   └── ui/                   # approval interface
-├── evals/
-│   ├── datasets/
-│   ├── metrics/
-│   ├── run_eval.py
-│   └── reports/
-├── tests/
-├── docker-compose.yml
 ├── pyproject.toml
-└── Makefile
+├── .env.example
+├── docs/
+├── data/
+│   ├── raw/                  # public docs you download (gitignored)
+│   ├── processed/            # built index (gitignored)
+│   └── synthetic/            # defect reports for evals
+├── src/mropilot/
+│   ├── schemas.py
+│   ├── llm.py                # provider-agnostic client + mock
+│   ├── ingestion/            # chunker, CLI
+│   ├── retrieval/            # BM25 index
+│   ├── agents/               # intake, reasoning, verifier
+│   ├── graph/                # LangGraph workflow
+│   ├── guardrails/           # abstention gate
+│   ├── audit/                # hash-chained log
+│   └── api/                  # FastAPI app
+├── evals/
+│   └── run_eval.py
+└── tests/
 ```
 
-## 9. Evaluation plan
+## 7. Data sources (public / synthetic)
+
+| Source | Use |
+|---|---|
+| FAA Aviation Maintenance Technician Handbooks | Stand-in for maintenance manual content |
+| FAA Airworthiness Directives and Advisory Circulars | Regulatory documents, cross-references |
+| NASA ASRS | Realistic free-text incident narratives |
+| NTSB incident reports | Failure case narratives |
+| Synthetic defect reports | Labelled evaluation set |
+
+> Real OEM manuals are proprietary and are **not** used.
+
+## 8. Evaluation plan
 
 | Dimension | Metric | Target |
 |---|---|---|
 | Retrieval | Recall@k, MRR on gold evidence | TBD |
 | Faithfulness | % steps supported by cited chunk | TBD |
 | Citation accuracy | % citations pointing to correct source | TBD |
-| Abstention | Precision/recall of correct refusals on unanswerable cases | TBD |
-| Task quality | Expert-rubric score of plans (1-5) | TBD |
-| Robustness | Success under injected malicious text in documents | TBD |
+| Abstention | Precision/recall of correct refusals | TBD (harness implemented) |
+| Robustness | Success under injected text in documents | TBD |
 | Efficiency | Cost and latency per defect | TBD |
 
-**Test set design:** answerable cases, unanswerable cases (evidence removed), conflicting-source cases, superseded-document cases, and adversarial cases.
+Ablations planned: no reranker, no verifier, no abstention gate, hosted vs local model.
 
-**Ablations:** no reranker, no verifier, no abstention gate, hosted vs local model.
+## 9. Roadmap
 
-## 10. Roadmap
+- [x] Scaffold: schemas, chunker, BM25 retrieval, agents, gate, audit log, API
+- [x] Unit and workflow tests with a mock LLM
+- [ ] Real corpus ingestion and first eval run
+- [ ] Synthetic defect set (30-50 cases) with gold evidence labels
+- [ ] Hybrid retrieval (embeddings + reranker)
+- [ ] Calibrate gate thresholds, add stemming to coverage check
+- [ ] Prompt-injection assertions in tests
+- [ ] Human approval UI and persistent run storage
+- [ ] Full eval, ablations, failure-mode write-up
+- [ ] Demo deployment and walkthrough video
 
-- [ ] **Phase 0:** Scope, threat model, data inventory
-- [ ] **Phase 1:** Ingestion pipeline and hybrid retrieval baseline
-- [ ] **Phase 2:** Synthetic defect dataset with gold evidence labels
-- [ ] **Phase 3:** Single-agent RAG baseline + first eval run
-- [ ] **Phase 4:** Multi-agent workflow (planner, reasoning, verifier)
-- [ ] **Phase 5:** Confidence gate, abstention, escalation
-- [ ] **Phase 6:** Human approval UI and audit trail
-- [ ] **Phase 7:** Full eval, ablations, failure-mode write-up
-- [ ] **Phase 8:** Demo deployment and short walkthrough video
+## 10. Known limitations
 
-## 11. Known limitations (to be updated)
-
+- Gate thresholds are placeholders pending calibration.
+- Coverage check is crude term overlap (no stemming).
+- Runs are held in memory; no UI yet.
 - Public handbooks are far simpler than real OEM manuals.
-- Synthetic defects may not reflect real hangar language.
 - Not validated by licensed maintenance engineers.
 
-## 12. Disclaimer
+## 11. Disclaimer
 
 Independent portfolio project. Not affiliated with or endorsed by any aerospace company. Not for operational use. Outputs must never be used for real maintenance decisions.
